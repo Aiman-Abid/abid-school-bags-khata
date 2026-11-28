@@ -1,588 +1,1657 @@
+// Abid School Bags Khata Management System
+// Firebase Cloud Database Version
+
 const STORAGE_KEY = "abid_school_bags_khata_v1";
 
 let customers = [];
 let selectedCustomerId = null;
 let currentFilter = "ALL";
-let editingTxId = null; // null = New Entry, string = Editing existing entry ID
+let editingTxId = null;
 
-// Load data permanently from LocalStorage on startup
+// Firebase Variables
+
+let auth;
+let db;
+let ledgerRef;
+
+let revision = 0;
+let committed = [];
+let saving = false;
+let session = 0;
+
+const el = id => document.getElementById(id);
+
+const clone = value => JSON.parse(JSON.stringify(value));
+
+// Cloud Status
+
+function status(message) {
+
+    el("cloudStatus").textContent = message;
+
+}
+
+// Validate Data
+
+function validLedger(data) {
+
+    const safeId = id =>
+        typeof id === "string" &&
+        /^[a-zA-Z0-9_-]+$/.test(id);
+
+    return Array.isArray(data) &&
+
+        new Set(data.map(c => c?.id)).size === data.length &&
+
+        data.every(c =>
+
+            c &&
+            safeId(c.id) &&
+            typeof c.name === "string" &&
+
+            [c.phone, c.city].every(v =>
+                v == null || typeof v === "string"
+            ) &&
+
+            Array.isArray(c.transactions) &&
+
+            new Set(
+                c.transactions.map(t => t?.id)
+            ).size === c.transactions.length &&
+
+            c.transactions.every(t =>
+
+                t &&
+                safeId(t.id) &&
+                typeof t.date === "string" &&
+
+                ["GARI", "UDHAR"].includes(t.category) &&
+
+                [t.debit, t.credit, t.bagsQty].every(v =>
+                    Number.isFinite(Number(v)) &&
+                    Number(v) >= 0
+                )
+
+            )
+
+        );
+
+}
+
+// Escape HTML For Security
+
+function escapeHtml(value) {
+
+    return String(value ?? "").replace(/[&<>"']/g, c => ({
+
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+
+    }[c]));
+
+}
+
+// Load Data From Firebase
+
+async function loadData(user) {
+
+    const token = ++session;
+
+    el("khataApp").style.display = "none";
+    el("loginPanel").style.display = "block";
+
+    ledgerRef = null;
+    customers = [];
+    committed = [];
+    revision = 0;
+    selectedCustomerId = null;
+
+    if (!user) {
+
+        el("loginStatus").textContent = "Please login.";
+
+        return;
+
+    }
+
+    el("loginStatus").textContent = "Loading cloud data...";
+
+    try {
+
+        const ref = db
+            .collection("users")
+            .doc(user.uid)
+            .collection("khata")
+            .doc("ledger");
+
+        const snap = await ref.get({
+            source: "server"
+        });
+
+        if (token !== session) return;
+
+        const data = snap.exists
+            ? snap.data()
+            : {
+                customers: [],
+                revision: 0
+            };
+
+        if (!validLedger(data.customers) ||
+            !Number.isInteger(data.revision)) {
+
+            throw new Error("Invalid cloud ledger");
+
+        }
+
+        customers = clone(data.customers);
+        committed = clone(customers);
+        revision = data.revision;
+
+        ledgerRef = ref;
+
+        renderAll();
+
+        el("loginPanel").style.display = "none";
+        el("khataApp").style.display = "block";
+
+        status("Cloud connected — saved data loaded");
+
+        if (!snap.exists) {
+
+            status(
+                "Empty cloud ledger — Restore your final JSON backup"
+            );
+
+        }
+
+    } catch (error) {
+
+        if (token === session) {
+
+            el("loginStatus").textContent =
+                "Cloud load failed: " +
+                error.message +
+                " — Retry / Refresh.";
+
+        }
+
+    }
+
+}
+
+// Initialize Firebase Authentication
+
 document.addEventListener("DOMContentLoaded", () => {
-  loadData();
-  renderAll();
+
+    try {
+
+        firebase.initializeApp(firebaseConfig);
+
+        auth = firebase.auth();
+
+        db = firebase.firestore();
+
+        el("loginForm").addEventListener(
+            "submit",
+            async e => {
+
+                e.preventDefault();
+
+                el("loginButton").disabled = true;
+
+                el("loginStatus").textContent =
+                    "Logging in...";
+
+                try {
+
+                    await auth.setPersistence(
+                        firebase.auth.Auth.Persistence.LOCAL
+                    );
+
+                    await auth.signInWithEmailAndPassword(
+
+                        el("loginEmail").value.trim(),
+
+                        el("loginPassword").value
+
+                    );
+
+                    el("loginPassword").value = "";
+
+                } catch (error) {
+
+                    el("loginStatus").textContent =
+                        "Login failed: " + error.code;
+
+                } finally {
+
+                    el("loginButton").disabled = false;
+
+                }
+
+            }
+
+        );
+
+        auth.onAuthStateChanged(loadData);
+
+    } catch (error) {
+
+        el("loginStatus").textContent =
+            "Firebase connection failed. Check internet and configuration.";
+
+        console.error(error);
+
+    }
+
 });
 
-function loadData() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    customers = raw ? JSON.parse(raw) : [];
-  } catch (e) {
-    console.error("Error loading data:", e);
-    customers = [];
-  }
+// Logout
+
+async function logoutKhata() {
+
+    if (!saving && auth) {
+
+        try {
+
+            await auth.signOut();
+
+            closeEntryModal();
+
+            closeEditCustomerModal();
+
+        } catch (error) {
+
+            alert("Logout failed: " + error.message);
+
+        }
+
+    }
+
 }
 
-function saveData() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(customers));
+// Automatic Cloud Data Saving
+
+async function saveData() {
+
+    if (!ledgerRef || saving) {
+
+        customers = clone(committed);
+
+        renderAll();
+
+        return false;
+
+    }
+
+    const next = clone(customers);
+
+    const expected = revision;
+
+    const ref = ledgerRef;
+
+    const token = session;
+
+    saving = true;
+
+    el("khataApp").inert = true;
+
+    status("Saving to cloud...");
+
+    try {
+
+        if (!validLedger(next)) {
+
+            throw new Error("Invalid data");
+
+        }
+
+        // Prevent exceeding Firestore document size limit
+
+        const dataSize = new TextEncoder()
+            .encode(JSON.stringify(next)).length;
+
+        if (dataSize > 700000) {
+
+            throw new Error(
+                "Ledger too large — contact developer for database migration"
+            );
+
+        }
+
+        // Protect data from accidental concurrent overwrites
+
+        await db.runTransaction(async tx => {
+
+            const snap = await tx.get(ref);
+
+            const serverRevision = snap.exists
+                ? snap.data().revision
+                : 0;
+
+            if (serverRevision !== expected) {
+
+                throw new Error(
+                    "Data changed on another device. Refresh before retrying."
+                );
+
+            }
+
+            tx.set(ref, {
+
+                customers: next,
+
+                revision: expected + 1,
+
+                updatedAt:
+                    firebase.firestore.FieldValue.serverTimestamp()
+
+            });
+
+        });
+
+        if (token !== session) return false;
+
+        revision = expected + 1;
+
+        committed = clone(next);
+
+        status("Saved to cloud ✓");
+
+        return true;
+
+    } catch (error) {
+
+        if (token === session) {
+
+            customers = clone(committed);
+
+            renderAll();
+
+            status("Not saved — refresh before retrying");
+
+            alert(
+                "Cloud save confirm nahi hui: " +
+                error.message +
+                "\nRefresh karke record check karein."
+            );
+
+        }
+
+        return false;
+
+    } finally {
+
+        saving = false;
+
+        el("khataApp").inert = false;
+
+    }
+
 }
 
-// Normalize text to detect same customer accurately (case/space insensitive)
+// Normalize Text
+
 function normalizeText(str) {
-  return (str || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+    return (str || "")
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, " ");
+
 }
+
+// Normalize Phone
 
 function normalizePhone(phone) {
-  return (phone || "").replace(/\D/g, "");
+
+    return (phone || "").replace(/\D/g, "");
+
 }
 
-// Find existing customer by Name OR Phone so duplicate customer list is NEVER created
-function findExistingCustomer(name, phone, excludeCustId = null) {
-  const normName = normalizeText(name);
-  const normPhone = normalizePhone(phone);
+// Find Existing Customer
 
-  return customers.find((c) => {
-    if (excludeCustId && c.id === excludeCustId) return false;
-    const sameName = normName && normalizeText(c.name) === normName;
-    const samePhone = normPhone && normPhone.length >= 7 && normalizePhone(c.phone) === normPhone;
-    return sameName || samePhone;
-  });
+function findExistingCustomer(
+    name,
+    phone,
+    excludeCustId = null
+) {
+
+    const normName = normalizeText(name);
+
+    const normPhone = normalizePhone(phone);
+
+    return customers.find(c => {
+
+        if (excludeCustId && c.id === excludeCustId) {
+
+            return false;
+
+        }
+
+        const sameName = normName &&
+            normalizeText(c.name) === normName;
+
+        const samePhone = normPhone &&
+            normPhone.length >= 7 &&
+            normalizePhone(c.phone) === normPhone;
+
+        return sameName || samePhone;
+
+    });
+
 }
 
-// Edit Customer Modal Controls
+// Edit Customer Modal
+
 function openEditCustomerModal() {
-  if (!selectedCustomerId) return;
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
 
-  document.getElementById("editCustNameInput").value = cust.name || "";
-  document.getElementById("editCustPhoneInput").value = cust.phone || "";
-  document.getElementById("editCustCityInput").value = cust.city || "";
+    if (!selectedCustomerId) return;
 
-  document.getElementById("editCustomerModal").classList.remove("hidden");
-}
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
 
-function closeEditCustomerModal() {
-  document.getElementById("editCustomerModal").classList.add("hidden");
-}
-
-function handleSaveCustomerEdit(e) {
-  e.preventDefault();
-  if (!selectedCustomerId) return;
-
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
-
-  const newName = document.getElementById("editCustNameInput").value.trim();
-  const newPhone = document.getElementById("editCustPhoneInput").value.trim();
-  const newCity = document.getElementById("editCustCityInput").value.trim();
-
-  if (!newName) {
-    alert("Customer ka naam likhna zaroori hai.");
-    return;
-  }
-
-  // Prevent accidentally matching another customer's exact name/phone
-  const duplicate = findExistingCustomer(newName, newPhone, cust.id);
-  if (duplicate) {
-    alert(`"${duplicate.name}" ke naam ya number se pehle se ek khata maujood hai.`);
-    return;
-  }
-
-  cust.name = newName;
-  cust.phone = newPhone;
-  cust.city = newCity;
-
-  saveData();
-  closeEditCustomerModal();
-  renderAll();
-}
-
-// Modal Controls for New Entry
-function openEntryModal(category = "GARI", prefillCustomer = null) {
-  editingTxId = null;
-  document.getElementById("entryForm").reset();
-  document.getElementById("custNameInput").disabled = false;
-  document.getElementById("entryCategory").value = category;
-  document.getElementById("entryDate").value = new Date().toISOString().split("T")[0];
-  document.getElementById("matchNotice").classList.add("hidden");
-  document.getElementById("saveEntryBtn").textContent = "Save Entry Permanently";
-
-  updateDatalist();
-  toggleGariFields();
-
-  if (prefillCustomer) {
-    document.getElementById("custNameInput").value = prefillCustomer.name;
-    document.getElementById("custPhoneInput").value = prefillCustomer.phone || "";
-    document.getElementById("custCityInput").value = prefillCustomer.city || "";
-    document.getElementById("matchNotice").classList.remove("hidden");
-  }
-
-  document.getElementById("entryModal").classList.remove("hidden");
-}
-
-// Modal Controls for Editing an Existing Entry
-function openEditEntryModal(txId) {
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
-
-  const tx = cust.transactions.find((t) => t.id === txId);
-  if (!tx) return;
-
-  editingTxId = txId;
-  document.getElementById("entryForm").reset();
-  document.getElementById("entryCategory").value = tx.category;
-  document.getElementById("entryDate").value = tx.date;
-
-  document.getElementById("custNameInput").value = cust.name;
-  document.getElementById("custNameInput").disabled = true; // Keep inside current customer during edit
-  document.getElementById("custPhoneInput").value = cust.phone || "";
-  document.getElementById("custCityInput").value = cust.city || "";
-  document.getElementById("matchNotice").classList.add("hidden");
-
-  document.getElementById("gariNameInput").value = tx.gariName || "";
-  document.getElementById("biltyNoInput").value = tx.biltyNo || "";
-  document.getElementById("bagsQtyInput").value = tx.bagsQty || "";
-  document.getElementById("kirayaNoteInput").value = tx.kirayaNote || "";
-
-  document.getElementById("debitAmountInput").value = tx.debit || "";
-  document.getElementById("creditAmountInput").value = tx.credit || "";
-  document.getElementById("entryNoteInput").value = tx.note || "";
-
-  toggleGariFields();
-  document.getElementById("modalTitle").textContent = "✎ Edit Khata Entry";
-  document.getElementById("saveEntryBtn").textContent = "Update Entry";
-  document.getElementById("entryModal").classList.remove("hidden");
-}
-
-function openEntryModalForCurrent(category) {
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (cust) openEntryModal(category, cust);
-}
-
-function closeEntryModal() {
-  editingTxId = null;
-  document.getElementById("custNameInput").disabled = false;
-  document.getElementById("entryModal").classList.add("hidden");
-}
-
-function toggleGariFields() {
-  const cat = document.getElementById("entryCategory").value;
-  const gariBox = document.getElementById("gariFieldsBox");
-  const modalTitle = document.getElementById("modalTitle");
-
-  if (cat === "GARI") {
-    gariBox.classList.remove("hidden");
-    if (!editingTxId) modalTitle.textContent = "🚚 New Gari Khata Entry";
-  } else {
-    gariBox.classList.add("hidden");
-    if (!editingTxId) modalTitle.textContent = "📒 New Udhar / Wasooli Entry";
-  }
-}
-
-function updateDatalist() {
-  const datalist = document.getElementById("existingCustomersList");
-  datalist.innerHTML = customers
-    .map((c) => `<option value="${c.name}">${c.phone ? c.phone + " - " : ""}${c.city || ""}</option>`)
-    .join("");
-}
-
-function autoFillCustomerInfo() {
-  if (editingTxId) return;
-
-  const nameVal = document.getElementById("custNameInput").value;
-  const phoneVal = document.getElementById("custPhoneInput").value;
-  const match = findExistingCustomer(nameVal, phoneVal);
-  const notice = document.getElementById("matchNotice");
-
-  if (match) {
-    notice.classList.remove("hidden");
-    if (!document.getElementById("custPhoneInput").value && match.phone) {
-      document.getElementById("custPhoneInput").value = match.phone;
-    }
-    if (!document.getElementById("custCityInput").value && match.city) {
-      document.getElementById("custCityInput").value = match.city;
-    }
-  } else {
-    notice.classList.add("hidden");
-  }
-}
-
-// Save New or Updated Entry
-function handleSaveEntry(e) {
-  e.preventDefault();
-
-  const category = document.getElementById("entryCategory").value;
-  const date = document.getElementById("entryDate").value;
-  const name = document.getElementById("custNameInput").value.trim();
-  const phone = document.getElementById("custPhoneInput").value.trim();
-  const city = document.getElementById("custCityInput").value.trim();
-
-  const gariName = document.getElementById("gariNameInput").value.trim();
-  const biltyNo = document.getElementById("biltyNoInput").value.trim();
-  const bagsQty = Number(document.getElementById("bagsQtyInput").value) || 0;
-  const kirayaNote = document.getElementById("kirayaNoteInput").value.trim();
-
-  const debit = Number(document.getElementById("debitAmountInput").value) || 0;
-  const credit = Number(document.getElementById("creditAmountInput").value) || 0;
-  const note = document.getElementById("entryNoteInput").value.trim();
-
-  if (!name) {
-    alert("Customer ka naam likhna zaroori hai.");
-    return;
-  }
-
-  if (category === "GARI" && !gariName) {
-    alert("Gari Khata ke liye Gari / Transport ka naam likhein.");
-    return;
-  }
-
-  if (debit === 0 && credit === 0 && bagsQty === 0) {
-    alert("Kam az kam Maal/Udhar amount, Wasooli, ya Bags quantity darj karein.");
-    return;
-  }
-
-  // Case 1: Editing an existing entry
-  if (editingTxId) {
-    const cust = customers.find((c) => c.id === selectedCustomerId);
     if (!cust) return;
 
-    const txIndex = cust.transactions.findIndex((t) => t.id === editingTxId);
-    if (txIndex === -1) return;
+    el("editCustNameInput").value = cust.name || "";
 
-    if (phone) cust.phone = phone;
-    if (city) cust.city = city;
+    el("editCustPhoneInput").value = cust.phone || "";
 
-    cust.transactions[txIndex] = {
-      ...cust.transactions[txIndex],
-      category,
-      date,
-      gariName: category === "GARI" ? gariName : "",
-      biltyNo: category === "GARI" ? biltyNo : "",
-      bagsQty: category === "GARI" ? bagsQty : 0,
-      kirayaNote: category === "GARI" ? kirayaNote : "",
-      debit,
-      credit,
-      note,
-    };
+    el("editCustCityInput").value = cust.city || "";
 
-    saveData();
-    closeEntryModal();
-    renderAll();
-    return;
-  }
+    el("editCustomerModal").classList.remove("hidden");
 
-  // Case 2: Adding a new entry (Auto-merges into existing customer if found)
-  const newTransaction = {
-    id: "tx_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-    category,
-    date,
-    gariName: category === "GARI" ? gariName : "",
-    biltyNo: category === "GARI" ? biltyNo : "",
-    bagsQty: category === "GARI" ? bagsQty : 0,
-    kirayaNote: category === "GARI" ? kirayaNote : "",
-    debit,
-    credit,
-    note,
-  };
-
-  let targetCustomer = findExistingCustomer(name, phone);
-
-  if (targetCustomer) {
-    if (phone && !targetCustomer.phone) targetCustomer.phone = phone;
-    if (city && !targetCustomer.city) targetCustomer.city = city;
-    targetCustomer.transactions.push(newTransaction);
-  } else {
-    targetCustomer = {
-      id: "cust_" + Date.now(),
-      name,
-      phone,
-      city,
-      transactions: [newTransaction],
-    };
-    customers.unshift(targetCustomer);
-  }
-
-  saveData();
-  selectedCustomerId = targetCustomer.id;
-  closeEntryModal();
-  renderAll();
 }
 
-// Calculate stats for a single customer
-function getCustomerStats(cust) {
-  let gariTotal = 0;
-  let totalDebit = 0;
-  let totalCredit = 0;
-  let hasGari = false;
+// Close Edit Customer Modal
 
-  cust.transactions.forEach((tx) => {
-    totalDebit += Number(tx.debit) || 0;
-    totalCredit += Number(tx.credit) || 0;
-    if (tx.category === "GARI") {
-      hasGari = true;
-      gariTotal += Number(tx.debit) || 0;
+function closeEditCustomerModal() {
+
+    el("editCustomerModal").classList.add("hidden");
+
+}
+
+// Save Customer Edit
+
+async function handleSaveCustomerEdit(e) {
+
+    e.preventDefault();
+
+    if (saving || !ledgerRef || !selectedCustomerId) return;
+
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
+
+    if (!cust) return;
+
+    const newName = el("editCustNameInput").value.trim();
+
+    const newPhone = el("editCustPhoneInput").value.trim();
+
+    const newCity = el("editCustCityInput").value.trim();
+
+    if (!newName) {
+
+        alert("Customer ka naam likhna zaroori hai.");
+
+        return;
+
     }
-  });
 
-  return {
-    gariTotal,
-    totalDebit,
-    totalCredit,
-    balance: totalDebit - totalCredit,
-    hasGari,
-  };
+    const duplicate = findExistingCustomer(
+
+        newName,
+
+        newPhone,
+
+        cust.id
+
+    );
+
+    if (duplicate) {
+
+        alert(
+            `"${duplicate.name}" ke naam ya number se pehle se ek khata maujood hai.`
+        );
+
+        return;
+
+    }
+
+    cust.name = newName;
+
+    cust.phone = newPhone;
+
+    cust.city = newCity;
+
+    if (!(await saveData())) return;
+
+    closeEditCustomerModal();
+
+    renderAll();
+
 }
+
+// Open New Entry Modal
+
+function openEntryModal(
+    category = "GARI",
+    prefillCustomer = null
+) {
+
+    editingTxId = null;
+
+    el("entryForm").reset();
+
+    el("custNameInput").disabled = false;
+
+    el("entryCategory").value = category;
+
+    const today = new Date();
+
+    const localDate = new Date(
+        today.getTime() -
+        today.getTimezoneOffset() * 60000
+    );
+
+    el("entryDate").value =
+        localDate.toISOString().split("T")[0];
+
+    el("matchNotice").classList.add("hidden");
+
+    el("saveEntryBtn").textContent =
+        "Save Entry Permanently";
+
+    updateDatalist();
+
+    toggleGariFields();
+
+    if (prefillCustomer) {
+
+        el("custNameInput").value =
+            prefillCustomer.name;
+
+        el("custPhoneInput").value =
+            prefillCustomer.phone || "";
+
+        el("custCityInput").value =
+            prefillCustomer.city || "";
+
+        el("matchNotice").classList.remove("hidden");
+
+    }
+
+    el("entryModal").classList.remove("hidden");
+
+}
+
+// Edit Existing Entry
+
+function openEditEntryModal(txId) {
+
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
+
+    if (!cust) return;
+
+    const tx = cust.transactions.find(
+        t => t.id === txId
+    );
+
+    if (!tx) return;
+
+    editingTxId = txId;
+
+    el("entryForm").reset();
+
+    el("entryCategory").value = tx.category;
+
+    el("entryDate").value = tx.date;
+
+    el("custNameInput").value = cust.name;
+
+    el("custNameInput").disabled = true;
+
+    el("custPhoneInput").value = cust.phone || "";
+
+    el("custCityInput").value = cust.city || "";
+
+    el("matchNotice").classList.add("hidden");
+
+    el("gariNameInput").value = tx.gariName || "";
+
+    el("biltyNoInput").value = tx.biltyNo || "";
+
+    el("bagsQtyInput").value = tx.bagsQty || "";
+
+    el("kirayaNoteInput").value = tx.kirayaNote || "";
+
+    el("debitAmountInput").value = tx.debit || "";
+
+    el("creditAmountInput").value = tx.credit || "";
+
+    el("entryNoteInput").value = tx.note || "";
+
+    toggleGariFields();
+
+    el("modalTitle").textContent =
+        "✎ Edit Khata Entry";
+
+    el("saveEntryBtn").textContent = "Update Entry";
+
+    el("entryModal").classList.remove("hidden");
+
+}
+
+// Open Entry For Current Customer
+
+function openEntryModalForCurrent(category) {
+
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
+
+    if (cust) {
+
+        openEntryModal(category, cust);
+
+    }
+
+}
+
+// Close Entry Modal
+
+function closeEntryModal() {
+
+    editingTxId = null;
+
+    el("custNameInput").disabled = false;
+
+    el("entryModal").classList.add("hidden");
+
+}
+
+// Toggle Gari Fields
+
+function toggleGariFields() {
+
+    const cat = el("entryCategory").value;
+
+    const gariBox = el("gariFieldsBox");
+
+    const modalTitle = el("modalTitle");
+
+    if (cat === "GARI") {
+
+        gariBox.classList.remove("hidden");
+
+        if (!editingTxId) {
+
+            modalTitle.textContent =
+                "🚚 New Gari Khata Entry";
+
+        }
+
+    } else {
+
+        gariBox.classList.add("hidden");
+
+        if (!editingTxId) {
+
+            modalTitle.textContent =
+                "📒 New Udhar / Wasooli Entry";
+
+        }
+
+    }
+
+}
+
+// Update Customer Suggestions
+
+function updateDatalist() {
+
+    const datalist = el("existingCustomersList");
+
+    datalist.innerHTML = customers
+
+        .map(c =>
+
+            `<option value="${escapeHtml(c.name)}">
+
+                ${escapeHtml(c.phone ? c.phone + " - " : "")}
+
+                ${escapeHtml(c.city || "")}
+
+            </option>`
+
+        )
+
+        .join("");
+
+}
+
+// Automatically Fill Customer Information
+
+function autoFillCustomerInfo() {
+
+    if (editingTxId) return;
+
+    const nameVal = el("custNameInput").value;
+
+    const phoneVal = el("custPhoneInput").value;
+
+    const match = findExistingCustomer(
+        nameVal,
+        phoneVal
+    );
+
+    const notice = el("matchNotice");
+
+    if (match) {
+
+        notice.classList.remove("hidden");
+
+        if (!el("custPhoneInput").value && match.phone) {
+
+            el("custPhoneInput").value = match.phone;
+
+        }
+
+        if (!el("custCityInput").value && match.city) {
+
+            el("custCityInput").value = match.city;
+
+        }
+
+    } else {
+
+        notice.classList.add("hidden");
+
+    }
+
+}
+
+// Save New Or Updated Entry
+
+async function handleSaveEntry(e) {
+
+    e.preventDefault();
+
+    if (saving || !ledgerRef) return;
+
+    const category = el("entryCategory").value;
+
+    const date = el("entryDate").value;
+
+    const name = el("custNameInput").value.trim();
+
+    const phone = el("custPhoneInput").value.trim();
+
+    const city = el("custCityInput").value.trim();
+
+    const gariName = el("gariNameInput").value.trim();
+
+    const biltyNo = el("biltyNoInput").value.trim();
+
+    const bagsQty = category === "GARI"
+        ? Number(el("bagsQtyInput").value) || 0
+        : 0;
+
+    const kirayaNote = el("kirayaNoteInput").value.trim();
+
+    const debit = Number(el("debitAmountInput").value) || 0;
+
+    const credit = Number(el("creditAmountInput").value) || 0;
+
+    const note = el("entryNoteInput").value.trim();
+
+    if (!name) {
+
+        alert("Customer ka naam likhna zaroori hai.");
+
+        return;
+
+    }
+
+    if (category === "GARI" && !gariName) {
+
+        alert(
+            "Gari Khata ke liye Gari / Transport ka naam likhein."
+        );
+
+        return;
+
+    }
+
+    if ([debit, credit, bagsQty].some(
+        value => !Number.isFinite(value) || value < 0
+    )) {
+
+        alert("Amount aur quantity valid honi chahiye.");
+
+        return;
+
+    }
+
+    if (debit === 0 && credit === 0 && bagsQty === 0) {
+
+        alert(
+            "Kam az kam Maal/Udhar amount, Wasooli, ya Bags quantity darj karein."
+        );
+
+        return;
+
+    }
+
+    // Edit Existing Transaction
+
+    if (editingTxId) {
+
+        const cust = customers.find(
+            c => c.id === selectedCustomerId
+        );
+
+        if (!cust) return;
+
+        const txIndex = cust.transactions.findIndex(
+            t => t.id === editingTxId
+        );
+
+        if (txIndex === -1) return;
+
+        if (phone) cust.phone = phone;
+
+        if (city) cust.city = city;
+
+        cust.transactions[txIndex] = {
+
+            ...cust.transactions[txIndex],
+
+            category,
+
+            date,
+
+            gariName: category === "GARI" ? gariName : "",
+
+            biltyNo: category === "GARI" ? biltyNo : "",
+
+            bagsQty,
+
+            kirayaNote: category === "GARI" ? kirayaNote : "",
+
+            debit,
+
+            credit,
+
+            note
+
+        };
+
+        if (!(await saveData())) return;
+
+        closeEntryModal();
+
+        renderAll();
+
+        return;
+
+    }
+
+    // Create New Transaction
+
+    const newTransaction = {
+
+        id: "tx_" + crypto.randomUUID(),
+
+        category,
+
+        date,
+
+        gariName: category === "GARI" ? gariName : "",
+
+        biltyNo: category === "GARI" ? biltyNo : "",
+
+        bagsQty,
+
+        kirayaNote: category === "GARI" ? kirayaNote : "",
+
+        debit,
+
+        credit,
+
+        note
+
+    };
+
+    let targetCustomer = findExistingCustomer(
+        name,
+        phone
+    );
+
+    if (targetCustomer) {
+
+        if (phone && !targetCustomer.phone) {
+
+            targetCustomer.phone = phone;
+
+        }
+
+        if (city && !targetCustomer.city) {
+
+            targetCustomer.city = city;
+
+        }
+
+        targetCustomer.transactions.push(newTransaction);
+
+    } else {
+
+        targetCustomer = {
+
+            id: "cust_" + crypto.randomUUID(),
+
+            name,
+
+            phone,
+
+            city,
+
+            transactions: [newTransaction]
+
+        };
+
+        customers.unshift(targetCustomer);
+
+    }
+
+    if (!(await saveData())) return;
+
+    selectedCustomerId = targetCustomer.id;
+
+    closeEntryModal();
+
+    renderAll();
+
+}
+
+// Calculate Customer Statistics
+
+function getCustomerStats(cust) {
+
+    let gariTotal = 0;
+
+    let totalDebit = 0;
+
+    let totalCredit = 0;
+
+    let hasGari = false;
+
+    cust.transactions.forEach(tx => {
+
+        totalDebit += Number(tx.debit) || 0;
+
+        totalCredit += Number(tx.credit) || 0;
+
+        if (tx.category === "GARI") {
+
+            hasGari = true;
+
+            gariTotal += Number(tx.debit) || 0;
+
+        }
+
+    });
+
+    return {
+
+        gariTotal,
+
+        totalDebit,
+
+        totalCredit,
+
+        balance: totalDebit - totalCredit,
+
+        hasGari
+
+    };
+
+}
+
+// Format Pakistani Rupees
 
 function formatRs(num) {
-  return "Rs. " + Number(num || 0).toLocaleString("en-PK");
+
+    return "Rs. " +
+        Number(num || 0).toLocaleString("en-PK");
+
 }
+
+// Customer Filters
 
 function setFilter(filter, btnEl) {
-  currentFilter = filter;
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-  btnEl.classList.add("active");
-  renderCustomerList();
+
+    currentFilter = filter;
+
+    document.querySelectorAll(".tab-btn")
+        .forEach(b => b.classList.remove("active"));
+
+    btnEl.classList.add("active");
+
+    renderCustomerList();
+
 }
+
+// Render Complete Software
 
 function renderAll() {
-  renderDashboardSummary();
-  renderCustomerList();
-  renderCustomerDetail();
+
+    renderDashboardSummary();
+
+    renderCustomerList();
+
+    renderCustomerDetail();
+
 }
+
+// Dashboard Summary
 
 function renderDashboardSummary() {
-  let totalGari = 0;
-  let totalGiven = 0;
-  let totalReceived = 0;
 
-  customers.forEach((c) => {
-    const st = getCustomerStats(c);
-    totalGari += st.gariTotal;
-    totalGiven += st.totalDebit;
-    totalReceived += st.totalCredit;
-  });
+    let totalGari = 0;
 
-  document.getElementById("totalCustomers").textContent = customers.length;
-  document.getElementById("totalGariAmount").textContent = formatRs(totalGari);
-  document.getElementById("totalGiven").textContent = formatRs(totalGiven);
-  document.getElementById("totalReceived").textContent = formatRs(totalReceived);
-  document.getElementById("netBalance").textContent = formatRs(totalGiven - totalReceived);
+    let totalGiven = 0;
+
+    let totalReceived = 0;
+
+    customers.forEach(c => {
+
+        const st = getCustomerStats(c);
+
+        totalGari += st.gariTotal;
+
+        totalGiven += st.totalDebit;
+
+        totalReceived += st.totalCredit;
+
+    });
+
+    el("totalCustomers").textContent = customers.length;
+
+    el("totalGariAmount").textContent = formatRs(totalGari);
+
+    el("totalGiven").textContent = formatRs(totalGiven);
+
+    el("totalReceived").textContent = formatRs(totalReceived);
+
+    el("netBalance").textContent =
+        formatRs(totalGiven - totalReceived);
+
 }
+
+// Render Customer List
 
 function renderCustomerList() {
-  const listEl = document.getElementById("customerList");
-  const query = normalizeText(document.getElementById("searchInput").value);
 
-  const filtered = customers.filter((c) => {
-    const st = getCustomerStats(c);
-    if (currentFilter === "GARI" && !st.hasGari) return false;
-    if (currentFilter === "BAQAYA" && st.balance <= 0) return false;
+    const listEl = el("customerList");
 
-    if (!query) return true;
-    const hay = normalizeText(`${c.name} ${c.phone} ${c.city}`);
-    return hay.includes(query);
-  });
+    const query = normalizeText(
+        el("searchInput").value
+    );
 
-  if (filtered.length === 0) {
-    listEl.innerHTML = `<p style="text-align:center;color:#64748b;padding:24px;font-size:13px;">Koi customer record nahi mila.</p>`;
-    return;
-  }
+    const filtered = customers.filter(c => {
 
-  listEl.innerHTML = filtered
-    .map((c) => {
-      const st = getCustomerStats(c);
-      const isActive = c.id === selectedCustomerId ? "active" : "";
-      const balColor = st.balance > 0 ? "text-red" : st.balance < 0 ? "text-green" : "";
+        const st = getCustomerStats(c);
 
-      return `
-        <div class="cust-item ${isActive}" onclick="selectCustomer('${c.id}')">
-          <div class="cust-info">
-            <h4>
-              ${c.name}
-              ${st.hasGari ? '<span class="badge badge-navy">GARI</span>' : ""}
-            </h4>
-            <p>${c.phone || "No Phone"} ${c.city ? "• " + c.city : ""}</p>
-          </div>
-          <div class="cust-bal">
-            <strong class="${balColor}">${formatRs(st.balance)}</strong>
-            <span>${st.balance > 0 ? "Baqaya" : st.balance < 0 ? "Advance" : "Clear"}</span>
-          </div>
-        </div>
-      `;
-    })
-    .join("");
+        if (currentFilter === "GARI" && !st.hasGari) {
+
+            return false;
+
+        }
+
+        if (currentFilter === "BAQAYA" && st.balance <= 0) {
+
+            return false;
+
+        }
+
+        if (!query) return true;
+
+        const hay = normalizeText(
+            `${c.name} ${c.phone} ${c.city}`
+        );
+
+        return hay.includes(query);
+
+    });
+
+    if (filtered.length === 0) {
+
+        listEl.innerHTML = `
+            <p style="
+                text-align:center;
+                color:#64748b;
+                padding:24px;
+                font-size:13px;
+            ">
+                Koi customer record nahi mila.
+            </p>
+        `;
+
+        return;
+
+    }
+
+    listEl.innerHTML = filtered.map(c => {
+
+        const st = getCustomerStats(c);
+
+        const isActive =
+            c.id === selectedCustomerId ? "active" : "";
+
+        const balColor =
+            st.balance > 0
+                ? "text-red"
+                : st.balance < 0
+                    ? "text-green"
+                    : "";
+
+        return `
+
+            <div class="cust-item ${isActive}"
+                onclick="selectCustomer('${c.id}')">
+
+                <div class="cust-info">
+
+                    <h4>
+
+                        ${escapeHtml(c.name)}
+
+                        ${st.hasGari
+                            ? '<span class="badge badge-navy">GARI</span>'
+                            : ""}
+
+                    </h4>
+
+                    <p>
+
+                        ${escapeHtml(c.phone || "No Phone")}
+
+                        ${escapeHtml(c.city ? "• " + c.city : "")}
+
+                    </p>
+
+                </div>
+
+                <div class="cust-bal">
+
+                    <strong class="${balColor}">
+                        ${formatRs(st.balance)}
+                    </strong>
+
+                    <span>
+
+                        ${st.balance > 0
+                            ? "Baqaya"
+                            : st.balance < 0
+                                ? "Advance"
+                                : "Clear"}
+
+                    </span>
+
+                </div>
+
+            </div>
+
+        `;
+
+    }).join("");
+
 }
+
+// Select Customer
 
 function selectCustomer(id) {
-  selectedCustomerId = id;
-  renderCustomerList();
-  renderCustomerDetail();
+
+    selectedCustomerId = id;
+
+    renderCustomerList();
+
+    renderCustomerDetail();
+
 }
+
+// Render Customer Ledger
 
 function renderCustomerDetail() {
-  const emptyEl = document.getElementById("emptyState");
-  const detailEl = document.getElementById("customerDetailView");
-  const cust = customers.find((c) => c.id === selectedCustomerId);
 
-  if (!cust) {
-    emptyEl.classList.remove("hidden");
-    detailEl.classList.add("hidden");
-    return;
-  }
+    const emptyEl = el("emptyState");
 
-  emptyEl.classList.add("hidden");
-  detailEl.classList.remove("hidden");
+    const detailEl = el("customerDetailView");
 
-  const st = getCustomerStats(cust);
-  document.getElementById("detailName").textContent = cust.name;
-  document.getElementById("detailMeta").textContent = `${cust.phone || "Phone nahi likha"} • ${cust.city || "City nahi likhi"}`;
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
 
-  const badge = document.getElementById("detailGariBadge");
-  if (st.hasGari) badge.classList.remove("hidden");
-  else badge.classList.add("hidden");
+    if (!cust) {
 
-  document.getElementById("custGariTotal").textContent = formatRs(st.gariTotal);
-  document.getElementById("custGivenTotal").textContent = formatRs(st.totalDebit);
-  document.getElementById("custReceivedTotal").textContent = formatRs(st.totalCredit);
-  document.getElementById("custNetBalance").textContent = formatRs(st.balance);
+        emptyEl.classList.remove("hidden");
 
-  // Sort transactions chronologically to calculate running balance accurately
-  const sortedTxs = [...cust.transactions].sort((a, b) => a.date.localeCompare(b.date));
-  let runningBalance = 0;
+        detailEl.classList.add("hidden");
 
-  const tbody = document.getElementById("ledgerTableBody");
-  tbody.innerHTML = sortedTxs
-    .map((tx) => {
-      runningBalance += (Number(tx.debit) || 0) - (Number(tx.credit) || 0);
+        return;
 
-      let detailsHtml = "";
-      if (tx.category === "GARI") {
-        detailsHtml += `<strong>🚚 ${tx.gariName}</strong>`;
-        if (tx.biltyNo) detailsHtml += ` (Bilty: ${tx.biltyNo})`;
-        if (tx.kirayaNote) detailsHtml += `<br><small>${tx.kirayaNote}</small>`;
-      }
-      if (tx.note) {
-        detailsHtml += `${detailsHtml ? "<br>" : ""}<span style="color:#475569">${tx.note}</span>`;
-      }
+    }
 
-      return `
-        <tr>
-          <td>${tx.date}</td>
-          <td>
-            <span class="badge ${tx.category === "GARI" ? "badge-navy" : "badge-orange"}">
-              ${tx.category === "GARI" ? "GARI" : "UDHAR"}
-            </span>
-          </td>
-          <td>${detailsHtml || "-"}</td>
-          <td>${tx.bagsQty ? tx.bagsQty + " Bags" : "-"}</td>
-          <td class="text-orange"><strong>${tx.debit ? formatRs(tx.debit) : "-"}</strong></td>
-          <td class="text-green"><strong>${tx.credit ? formatRs(tx.credit) : "-"}</strong></td>
-          <td><strong>${formatRs(runningBalance)}</strong></td>
-          <td class="no-print" style="white-space:nowrap;">
-            <button class="del-row-btn" style="color:#073b7a;margin-right:8px;" title="Edit Entry" onclick="openEditEntryModal('${tx.id}')">✎ Edit</button>
-            <button class="del-row-btn" title="Delete Entry" onclick="deleteTransaction('${tx.id}')">✕</button>
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
+    emptyEl.classList.add("hidden");
+
+    detailEl.classList.remove("hidden");
+
+    const st = getCustomerStats(cust);
+
+    el("detailName").textContent = cust.name;
+
+    el("detailMeta").textContent =
+        `${cust.phone || "Phone nahi likha"} • ${cust.city || "City nahi likhi"}`;
+
+    const badge = el("detailGariBadge");
+
+    if (st.hasGari) {
+
+        badge.classList.remove("hidden");
+
+    } else {
+
+        badge.classList.add("hidden");
+
+    }
+
+    el("custGariTotal").textContent =
+        formatRs(st.gariTotal);
+
+    el("custGivenTotal").textContent =
+        formatRs(st.totalDebit);
+
+    el("custReceivedTotal").textContent =
+        formatRs(st.totalCredit);
+
+    el("custNetBalance").textContent =
+        formatRs(st.balance);
+
+    // Sort Transactions By Date
+
+    const sortedTxs = [...cust.transactions].sort(
+        (a, b) => a.date.localeCompare(b.date)
+    );
+
+    let runningBalance = 0;
+
+    const tbody = el("ledgerTableBody");
+
+    tbody.innerHTML = sortedTxs.map(tx => {
+
+        runningBalance +=
+            (Number(tx.debit) || 0) -
+            (Number(tx.credit) || 0);
+
+        let detailsHtml = "";
+
+        if (tx.category === "GARI") {
+
+            detailsHtml +=
+                `<strong>🚚 ${escapeHtml(tx.gariName)}</strong>`;
+
+            if (tx.biltyNo) {
+
+                detailsHtml +=
+                    ` (Bilty: ${escapeHtml(tx.biltyNo)})`;
+
+            }
+
+            if (tx.kirayaNote) {
+
+                detailsHtml +=
+                    `<br><small>${escapeHtml(tx.kirayaNote)}</small>`;
+
+            }
+
+        }
+
+        if (tx.note) {
+
+            detailsHtml +=
+                `${detailsHtml ? "<br>" : ""}
+                <span style="color:#475569">
+                    ${escapeHtml(tx.note)}
+                </span>`;
+
+        }
+
+        return `
+
+            <tr>
+
+                <td>${escapeHtml(tx.date)}</td>
+
+                <td>
+
+                    <span class="badge ${
+                        tx.category === "GARI"
+                            ? "badge-navy"
+                            : "badge-orange"
+                    }">
+
+                        ${tx.category === "GARI"
+                            ? "GARI"
+                            : "UDHAR"}
+
+                    </span>
+
+                </td>
+
+                <td>${detailsHtml || "-"}</td>
+
+                <td>
+                    ${tx.bagsQty
+                        ? Number(tx.bagsQty) + " Bags"
+                        : "-"}
+                </td>
+
+                <td class="text-orange">
+
+                    <strong>
+                        ${tx.debit ? formatRs(tx.debit) : "-"}
+                    </strong>
+
+                </td>
+
+                <td class="text-green">
+
+                    <strong>
+                        ${tx.credit ? formatRs(tx.credit) : "-"}
+                    </strong>
+
+                </td>
+
+                <td>
+
+                    <strong>
+                        ${formatRs(runningBalance)}
+                    </strong>
+
+                </td>
+
+                <td class="no-print"
+                    style="white-space:nowrap;">
+
+                    <button class="del-row-btn"
+                        style="color:#073b7a;margin-right:8px;"
+                        title="Edit Entry"
+                        onclick="openEditEntryModal('${tx.id}')">
+
+                        ✎ Edit
+
+                    </button>
+
+                    <button class="del-row-btn"
+                        title="Delete Entry"
+                        onclick="deleteTransaction('${tx.id}')">
+
+                        ✕
+
+                    </button>
+
+                </td>
+
+            </tr>
+
+        `;
+
+    }).join("");
+
 }
 
-// Controlled Deletion (Only deletes when explicitly confirmed)
-function deleteTransaction(txId) {
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
+// Delete Transaction
 
-  if (!confirm("Kya aap waqai is entry ko delete karna chahte hain?")) return;
+async function deleteTransaction(txId) {
 
-  cust.transactions = cust.transactions.filter((t) => t.id !== txId);
-  saveData();
-  renderAll();
+    if (saving || !ledgerRef) return;
+
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
+
+    if (!cust) return;
+
+    if (!confirm(
+        "Kya aap waqai is entry ko delete karna chahte hain?"
+    )) return;
+
+    cust.transactions = cust.transactions.filter(
+        t => t.id !== txId
+    );
+
+    if (!(await saveData())) return;
+
+    renderAll();
+
 }
 
-function deleteCurrentCustomer() {
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
+// Delete Complete Customer Khata
 
-  if (!confirm(`Kya aap "${cust.name}" ka poora khata hamesha ke liye delete karna chahte hain?`)) return;
+async function deleteCurrentCustomer() {
 
-  customers = customers.filter((c) => c.id !== selectedCustomerId);
-  selectedCustomerId = null;
-  saveData();
-  renderAll();
+    if (saving || !ledgerRef) return;
+
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
+
+    if (!cust) return;
+
+    if (!confirm(
+        `Kya aap "${cust.name}" ka poora khata hamesha ke liye delete karna chahte hain?`
+    )) return;
+
+    customers = customers.filter(
+        c => c.id !== selectedCustomerId
+    );
+
+    selectedCustomerId = null;
+
+    if (!(await saveData())) return;
+
+    renderAll();
+
 }
 
 // WhatsApp Khata Summary
+
 function shareWhatsApp() {
-  const cust = customers.find((c) => c.id === selectedCustomerId);
-  if (!cust) return;
 
-  const st = getCustomerStats(cust);
-  const msg =
-    `*Abid School Bags — Khata Statement*%0A` +
-    `Customer: *${cust.name}*%0A` +
-    `Total Maal / Udhar: ${formatRs(st.totalDebit)}%0A` +
-    `Total Wasooli: ${formatRs(st.totalCredit)}%0A` +
-    `*Net Baqaya: ${formatRs(st.balance)}*%0A%0A` +
-    `Shukriya!`;
+    const cust = customers.find(
+        c => c.id === selectedCustomerId
+    );
 
-  const phone = normalizePhone(cust.phone);
-  const formattedPhone = phone.startsWith("0") ? "92" + phone.slice(1) : phone;
-  const url = formattedPhone
-    ? `https://wa.me/${formattedPhone}?text=${msg}`
-    : `https://wa.me/?text=${msg}`;
+    if (!cust) return;
 
-  window.open(url, "_blank");
+    const st = getCustomerStats(cust);
+
+    const msg =
+
+        `*Abid School Bags — Khata Statement*\n` +
+
+        `Customer: *${cust.name}*\n` +
+
+        `Total Maal / Udhar: ${formatRs(st.totalDebit)}\n` +
+
+        `Total Wasooli: ${formatRs(st.totalCredit)}\n` +
+
+        `*Net Baqaya: ${formatRs(st.balance)}*\n\n` +
+
+        `Shukriya!`;
+
+    const phone = normalizePhone(cust.phone);
+
+    const formattedPhone = phone.startsWith("0")
+        ? "92" + phone.slice(1)
+        : phone;
+
+    const url = formattedPhone
+
+        ? `https://wa.me/${formattedPhone}?text=${encodeURIComponent(msg)}`
+
+        : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+
+    window.open(url, "_blank", "noopener,noreferrer");
+
 }
 
-// Lifetime Backup & Restore (.json file)
+// Manual Backup Option
+
 function exportBackup() {
-  const blob = new Blob([JSON.stringify(customers, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  const today = new Date().toISOString().split("T")[0];
-  a.href = url;
-  a.download = `Abid-School-Bags-Khata-Backup-${today}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
+
+    if (!ledgerRef || saving) return;
+
+    const blob = new Blob(
+
+        [JSON.stringify(customers, null, 2)],
+
+        { type: "application/json" }
+
+    );
+
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+
+    const today = new Date()
+        .toISOString()
+        .split("T")[0];
+
+    a.href = url;
+
+    a.download =
+        `Abid-School-Bags-Khata-Backup-${today}.json`;
+
+    a.click();
+
+    URL.revokeObjectURL(url);
+
 }
+
+// Restore Old JSON Backup To Firebase
 
 function importBackup(event) {
-  const file = event.target.files[0];
-  if (!file) return;
 
-  const reader = new FileReader();
-  reader.onload = function (e) {
-    try {
-      const imported = JSON.parse(e.target.result);
-      if (!Array.isArray(imported)) throw new Error("Invalid file");
+    if (saving || !ledgerRef) return;
 
-      if (confirm("Kya aap is backup file ka data restore karna chahte hain?")) {
-        customers = imported;
-        selectedCustomerId = null;
-        saveData();
-        renderAll();
-        alert("Data kamyabi se restore ho gaya!");
-      }
-    } catch (err) {
-      alert("Ghalat backup file! Sirf valid .json backup file select karein.");
-    }
-  };
-  reader.readAsText(file);
-  event.target.value = "";
+    const file = event.target.files[0];
+
+    if (!file) return;
+
+    const restoreSession = session;
+
+    const reader = new FileReader();
+
+    reader.onload = async function(e) {
+
+        if (restoreSession !== session || saving || !ledgerRef) {
+            return;
+        }
+
+        try {
+
+            const imported = JSON.parse(e.target.result);
+
+            if (!validLedger(imported)) {
+
+                throw new Error("Invalid backup file");
+
+            }
+
+            if (confirm(
+
+                "Restore se mojooda cloud khata replace ho jayega. " +
+
+                "Kya aap confirm karte hain?"
+
+            )) {
+
+                customers = imported;
+
+                selectedCustomerId = null;
+
+                if (!(await saveData())) return;
+
+                renderAll();
+
+                alert(
+                    "Data kamyabi se Firebase Cloud mein restore ho gaya!"
+                );
+
+            }
+
+        } catch (error) {
+
+            alert(
+                "Ghalat backup file! Sirf valid .json backup file select karein."
+            );
+
+        }
+
+    };
+
+    reader.readAsText(file);
+
+    event.target.value = "";
+
 }
 
-/* Print Invoice Function */
+// Print Invoice Function
+
 function printInvoice() {
-  const sizeEl = document.getElementById("printSize");
-  const size = sizeEl ? sizeEl.value : "a4";
 
-  document.body.classList.remove("print-a4", "print-80mm", "print-58mm");
-  document.body.classList.add("print-" + size);
+    const sizeEl = el("printSize");
 
-  window.print();
+    const size = sizeEl ? sizeEl.value : "a4";
+
+    document.body.classList.remove(
+
+        "print-a4",
+
+        "print-80mm",
+
+        "print-58mm"
+
+    );
+
+    document.body.classList.add("print-" + size);
+
+    window.print();
+
 }
 
-/* Reset Print Size After Printing */
-window.addEventListener("afterprint", function () {
-  document.body.classList.remove("print-a4", "print-80mm", "print-58mm");
+// Reset Print Size After Printing
+
+window.addEventListener("afterprint", function() {
+
+    document.body.classList.remove(
+
+        "print-a4",
+
+        "print-80mm",
+
+        "print-58mm"
+
+    );
+
 });

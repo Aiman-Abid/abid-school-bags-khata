@@ -208,9 +208,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 try {
 
-                    await auth.setPersistence(
-                        firebase.auth.Auth.Persistence.LOCAL
-                    );
+                   await auth.setPersistence(
+    firebase.auth.Auth.Persistence.SESSION
+);
 
                     await auth.signInWithEmailAndPassword(
 

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1e1b4b" />
+  <title>Abid School Bags — Gari & Udhar Khata</title>
+  <link rel="icon" href="data:," />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="brand">
+      <!-- Naya Logo Image Tag -->
+      <div class="logo-box custom-logo">
+        <img src="logo.png" alt="Abid School Bags Logo" />
+      </div>
+
+      <div>
+        <h1>Abid School Bags</h1>
+        <p>Gari & Udhar Khata Management System</p>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn btn-outline" onclick="exportBackup()">⬇ Backup Data</button>
+      <label class="btn btn-outline file-label">
+        ⬆ Restore Data
+        <input type="file" id="restoreFile" accept=".json" onchange="importBackup(event)" hidden />
+      </label>
+      <button class="btn btn-primary" onclick="openEntryModal('GARI')">+ Gari Khata Entry</button>
+      <button class="btn btn-secondary" onclick="openEntryModal('UDHAR')">+ Udhar / Wasooli</button>
+    </div>
+  </header>
+
+  <!-- Summary Cards -->
+  <section class="summary-grid">
+    <div class="card stat-card">
+      <span class="stat-label">Total Customers</span>
+      <h2 id="totalCustomers">0</h2>
+    </div>
+    <div class="card stat-card">
+      <span class="stat-label">Total Gari Khata (Bilty)</span>
+      <h2 id="totalGariAmount" class="text-navy">Rs. 0</h2>
+    </div>
+    <div class="card stat-card">
+      <span class="stat-label">Total Udhar / Maal Diya</span>
+      <h2 id="totalGiven" class="text-orange">Rs. 0</h2>
+    </div>
+    <div class="card stat-card">
+      <span class="stat-label">Total Wasooli (Received)</span>
+      <h2 id="totalReceived" class="text-green">Rs. 0</h2>
+    </div>
+    <div class="card stat-card highlight-card">
+      <span class="stat-label">Net Baqaya (Receivable)</span>
+      <h2 id="netBalance">Rs. 0</h2>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- Left Panel: Customer List -->
+    <aside class="card customer-panel">
+      <div class="panel-header">
+        <h3>Customers Khata List</h3>
+        <div class="filter-tabs">
+          <button class="tab-btn active" onclick="setFilter('ALL', this)">All</button>
+          <button class="tab-btn" onclick="setFilter('GARI', this)">Gari Khata</button>
+          <button class="tab-btn" onclick="setFilter('BAQAYA', this)">Baqaya</button>
+        </div>
+      </div>
+
+      <div class="search-box">
+        <input
+          type="text"
+          id="searchInput"
+          placeholder="Search customer name, phone, city..."
+          oninput="renderCustomerList()"
+        />
+      </div>
+
+      <div id="customerList" class="customer-list"></div>
+    </aside>
+
+    <!-- Right Panel: Customer Detail Ledger -->
+    <section class="card ledger-panel" id="ledgerPanel">
+      <div id="emptyState" class="empty-state">
+        <div class="empty-icon">📒</div>
+        <h3>Koi Customer Select Karein</h3>
+        <p>
+          Left list se kisi customer par click karein ya upar <strong>"+ Gari Khata Entry"</strong> par click karke naya record darj karein.
+          <br />
+          <em>Note: Agar customer pehle se maujood hoga to uski alag list nahi banegi, balkay usi ke khate mein entry add hogi.</em>
+        </p>
+      </div>
+
+      <div id="customerDetailView" class="hidden">
+        <div class="detail-header">
+          <div>
+            <div class="title-row">
+              <h2 id="detailName">Customer Name</h2>
+              <span id="detailGariBadge" class="badge badge-navy hidden">Gari Khata</span>
+            </div>
+            <p id="detailMeta" class="meta-text">Phone • City</p>
+          </div>
+
+          <div class="detail-actions">
+            <button class="btn btn-primary btn-sm" onclick="openEntryModalForCurrent('GARI')">+ Gari Entry</button>
+            <button class="btn btn-secondary btn-sm" onclick="openEntryModalForCurrent('UDHAR')">+ Udhar / Wasooli</button>
+            <button class="btn btn-outline btn-sm" onclick="openEditCustomerModal()">✎ Edit Customer</button>
+            <button class="btn btn-whatsapp btn-sm" onclick="shareWhatsApp()">WhatsApp</button>
+            <button class="btn btn-outline btn-sm" onclick="window.print()">Print</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteCurrentCustomer()">Delete Khata</button>
+          </div>
+        </div>
+
+        <div class="detail-stats">
+          <div class="mini-stat">
+            <span>Gari Khata Total</span>
+            <strong id="custGariTotal">Rs. 0</strong>
+          </div>
+          <div class="mini-stat">
+            <span>Total Maal / Udhar</span>
+            <strong id="custGivenTotal">Rs. 0</strong>
+          </div>
+          <div class="mini-stat">
+            <span>Total Wasooli</span>
+            <strong id="custReceivedTotal" class="text-green">Rs. 0</strong>
+          </div>
+          <div class="mini-stat balance-box">
+            <span>Baqaya Balance</span>
+            <strong id="custNetBalance">Rs. 0</strong>
+          </div>
+        </div>
+
+        <div class="table-wrapper">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Type</th>
+                <th>Gari / Bilty / Tafseel</th>
+                <th>Bags Qty</th>
+                <th>Udhar / Maal (+)</th>
+                <th>Wasooli (-)</th>
+                <th>Balance</th>
+                <th class="no-print">Action</th>
+              </tr>
+            </thead>
+            <tbody id="ledgerTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal for Adding / Editing Entry -->
+  <div id="entryModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">New Khata Entry</h3>
+        <button class="close-btn" onclick="closeEntryModal()">✕</button>
+      </div>
+
+      <form id="entryForm" onsubmit="handleSaveEntry(event)">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Entry Category *</label>
+            <select id="entryCategory" onchange="toggleGariFields()">
+              <option value="GARI">Gari Khata (Transport / Bilty)</option>
+              <option value="UDHAR">Aam Udhar / Wasooli</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Date *</label>
+            <input type="date" id="entryDate" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label>Customer Name * (Auto-Match Existing)</label>
+            <input
+              type="text"
+              id="custNameInput"
+              list="existingCustomersList"
+              placeholder="e.g. Ali Traders"
+              oninput="autoFillCustomerInfo()"
+              required
+            />
+            <datalist id="existingCustomersList"></datalist>
+            <small id="matchNotice" class="match-notice hidden">
+              ✓ Maujooda customer mil gaya — entry isi khate mein add hogi!
+            </small>
+          </div>
+
+          <div class="form-group">
+            <label>Phone / WhatsApp Number</label>
+            <input
+              type="text"
+              id="custPhoneInput"
+              placeholder="e.g. 03001234567"
+              oninput="autoFillCustomerInfo()"
+            />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>City / Address</label>
+          <input type="text" id="custCityInput" placeholder="e.g. Lahore, Faisalabad, Multan" />
+        </div>
+
+        <!-- Gari Specific Fields -->
+        <div id="gariFieldsBox" class="gari-box">
+          <h4>🚚 Gari / Transport Details</h4>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Gari / Adda Name *</label>
+              <input type="text" id="gariNameInput" placeholder="e.g. Madina Goods / Bilal Daewoo" />
+            </div>
+            <div class="form-group">
+              <label>Bilty / Gate Pass #</label>
+              <input type="text" id="biltyNoInput" placeholder="e.g. BL-452" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>School Bags Quantity (Nag / Pcs)</label>
+              <input type="number" id="bagsQtyInput" min="0" placeholder="e.g. 50" />
+            </div>
+            <div class="form-group">
+              <label>Kiraya / Fare Note</label>
+              <input type="text" id="kirayaNoteInput" placeholder="e.g. Kiraya Baqaya / Paid" />
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label>Maal / Udhar Amount (Rs.)</label>
+            <input type="number" id="debitAmountInput" min="0" step="1" placeholder="0" />
+          </div>
+          <div class="form-group">
+            <label>Wasooli / Cash Received (Rs.)</label>
+            <input type="number" id="creditAmountInput" min="0" step="1" placeholder="0" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>Additional Description / Tafseel</label>
+          <input type="text" id="entryNoteInput" placeholder="e.g. 30 Large Bags + 20 Kids Bags" />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" onclick="closeEntryModal()">Cancel</button>
+          <button type="submit" id="saveEntryBtn" class="btn btn-primary">Save Entry Permanently</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal for Editing Customer Details -->
+  <div id="editCustomerModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>✎ Edit Customer Details</h3>
+        <button class="close-btn" onclick="closeEditCustomerModal()">✕</button>
+      </div>
+
+      <form id="editCustomerForm" onsubmit="handleSaveCustomerEdit(event)">
+        <div class="form-group">
+          <label>Customer Name *</label>
+          <input type="text" id="editCustNameInput" required />
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label>Phone / WhatsApp Number</label>
+            <input type="text" id="editCustPhoneInput" />
+          </div>
+          <div class="form-group">
+            <label>City / Address</label>
+            <input type="text" id="editCustCityInput" />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" onclick="closeEditCustomerModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary">Update Customer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="script.js"></script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("sw.js").catch((err) => console.log("SW error:", err));
+      });
+    }
+  </script>
+</body>
+</html>
